@@ -1,0 +1,50 @@
+# Acceptance Thresholds Governance (Appendix E, Phase 1 provisional)
+schema_version: 1
+status: provisional
+owner: "qa"
+signatories: []
+freeze_commit: null
+config_fingerprint: null
+pilot_report: null
+entries:
+  cold_write:
+    max_ttft_overhead_ratio: 0.05
+    max_tps_overhead_ratio: 0.05
+    stats:
+      measured_rounds_min: 20
+      p99_requires_n: 100
+      bootstrap_ci: 0.95
+    protocol_gates:
+      drops_delta: 0
+      pending_writes: 0
+      drain_before_measure: true
+  warm_read:
+    min_hit_ratio_of_expected_R: 0.99
+    l2_bypass_l1: true
+    bytes_match_expected: true
+  hbm_slots:
+    max_relative_delta: 0.05
+  zos_decode:
+    max_throughput_overhead_ratio: null
+  rollout:
+    rollback_rto_sec: null
+  goodput:
+    req_slo_attainment_min: 0.95
+    error_rate_max: 0.001
+    slo_buckets:
+      - name: "4K"
+        prompt_tokens_max: 4096
+        slo_ttft_s: 1.0
+        slo_tpot_ms: 50.0
+      - name: "32K"
+        prompt_tokens_max: 32768
+        slo_ttft_s: 5.0
+        slo_tpot_ms: 50.0
+      - name: "128K"
+        prompt_tokens_max: 131072
+        slo_ttft_s: 15.0
+        slo_tpot_ms: 50.0
+  sampling:
+    aime_gpqa_hle_tolerance: null
+  security_exception:
+    security_exception_id: null

@@ -1,0 +1,354 @@
+# DeepInfer x UCM Metrics Dictionary (Appendix D, Phase 1 Normative)
+schema_version: 1
+metrics:
+  - stat_key: query_tokens
+    name: ucm:total_prefix_query_tokens_total
+    type: counter
+    unit: tokens
+    description: Total prompt tokens L queried against optional prefix cache.
+    alias: ucm_prefix_cache_query_tokens_total
+    phase: P1
+    owner: ucm
+    phase2_mapping: same
+    ab_comparable: true
+
+  - stat_key: usable_query_tokens
+    name: ucm:deepinfer_usable_query_tokens_total
+    type: counter
+    unit: tokens
+    description: Total usable query tokens max(0, L - keep_tokens).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: query_blocks
+    name: ucm:total_prefix_query_blocks_total
+    type: counter
+    unit: blocks
+    description: Total prompt blocks L // block_size queried against optional prefix cache.
+    alias: null
+    phase: P1
+    owner: ucm
+    phase2_mapping: same
+    ab_comparable: true
+
+  - stat_key: kv_matched_tokens
+    name: ucm:deepinfer_kv_matched_tokens_total
+    type: counter
+    unit: tokens
+    description: Contiguous valid KV block prefix tokens (diagnostic).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: alias_ucm_hit_tokens_if_aligned
+    ab_comparable: false
+
+  - stat_key: hit_tokens
+    name: ucm:deepinfer_restorable_tokens_total
+    type: counter
+    unit: tokens
+    description: Actual restorable boundary tokens R (stats exposes hit_tokens and restorable_tokens identically; single Prometheus counter).
+    alias: ucm_prefix_cache_hit_tokens_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep_distinct_from_ucm_hit_tokens
+    ab_comparable: false
+
+  - stat_key: resumed_tokens
+    name: ucm:deepinfer_resumed_tokens_total
+    type: counter
+    unit: tokens
+    description: Resumed tokens written to seq.num_cached_tokens (= R; includes Phase 2 reserve cap).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: hit_requests
+    name: ucm:deepinfer_prefix_hit_requests_total
+    type: counter
+    unit: requests
+    description: Requests with restorable boundary R > 0.
+    alias: ucm_prefix_cache_hit_requests_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: true
+
+  - stat_key: matched_blocks
+    name: ucm:deepinfer_matched_blocks_total
+    type: counter
+    unit: blocks
+    description: Contiguous valid KV blocks matched (kv_matched_tokens // 128; diagnostic).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: store_read_bytes
+    name: ucm:deepinfer_store_read_bytes_total
+    type: counter
+    unit: bytes
+    description: KV+State bytes read from L2 POSIX store (excludes L1 DRAM hits).
+    alias: ucm_store_read_bytes_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: compare_ucm_load_bytes_no_double_count
+    ab_comparable: false
+
+  - stat_key: store_write_bytes
+    name: ucm:deepinfer_store_write_bytes_total
+    type: counter
+    unit: bytes
+    description: KV+State bytes committed to L2 POSIX store.
+    alias: ucm_store_write_bytes_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: compare_ucm_save_bytes_no_double_count
+    ab_comparable: false
+
+  - stat_key: h2d_bytes
+    name: ucm:deepinfer_h2d_bytes_total
+    type: counter
+    unit: bytes
+    description: Host-to-Device logical/DMA bytes restored into cache engine.
+    alias: ucm_h2d_bytes_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: d2h_bytes
+    name: ucm:deepinfer_d2h_bytes_total
+    type: counter
+    unit: bytes
+    description: Device-to-Host logical/DMA bytes captured from cache engine.
+    alias: ucm_d2h_bytes_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: state_restored_requests
+    name: ucm:deepinfer_state_restored_requests_total
+    type: counter
+    unit: requests
+    description: Requests that restored a valid State snapshot (Phase 1 mock; Phase 2 Q10 default 0).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: state_restored_tokens
+    name: ucm:deepinfer_state_restored_tokens_total
+    type: counter
+    unit: tokens
+    description: Cumulative tokens whose State snapshot was restored.
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: state_read_bytes
+    name: ucm:deepinfer_state_read_bytes_total
+    type: counter
+    unit: bytes
+    description: L2 State bytes read from POSIX store (subset of store_read_bytes).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: state_write_bytes
+    name: ucm:deepinfer_state_write_bytes_total
+    type: counter
+    unit: bytes
+    description: L2 State bytes committed to POSIX store (subset of store_write_bytes).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: state_checksum_errors
+    name: ucm:deepinfer_state_checksum_errors_total
+    type: counter
+    unit: count
+    description: State checksum verification failures (subset of checksum_errors).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: checksum_errors
+    name: ucm:deepinfer_checksum_errors_total
+    type: counter
+    unit: count
+    description: Total KV+State checksum failures quarantined (KV errors + State errors).
+    alias: ucm_checksum_errors_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: pending_writes
+    name: ucm:deepinfer_pending_writes
+    type: gauge
+    unit: tasks
+    description: Current pending write tasks in OptIO bounded queue.
+    alias: ucm_pending_writes
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: backpressure_drops
+    name: ucm:deepinfer_backpressure_drops_total
+    type: counter
+    unit: writes
+    description: Optional write tasks dropped due to queue full, timeout, or disk full.
+    alias: ucm_backpressure_drops_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: load_timeouts
+    name: ucm:deepinfer_load_timeouts_total
+    type: counter
+    unit: requests
+    description: Optional prefix cache loads aborted on timeout and fallen back to full prefill.
+    alias: ucm_load_timeouts_total
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: store_used_bytes
+    name: ucm:deepinfer_store_used_bytes
+    type: gauge
+    unit: bytes
+    description: Adapter-owned L2 store disk usage in bytes.
+    alias: ucm_store_used_bytes
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: replace_with_ucm_posix_store_used_bytes_if_migrated
+    ab_comparable: false
+
+  - stat_key: recovered_orphans
+    name: ucm:deepinfer_recovered_orphans_total
+    type: counter
+    unit: files
+    description: Orphan tmp files, broken indexes, dangling snapshots, and unreferenced blobs cleaned during recovery.
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: decode_checkpoints
+    name: ucm:deepinfer_decode_checkpoints_total
+    type: counter
+    unit: checkpoints
+    description: ZOS decode checkpoints committed (P1-ext).
+    alias: null
+    phase: P1-ext
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: l1_hit_tokens
+    name: ucm:deepinfer_l1_hit_tokens_total
+    type: counter
+    unit: tokens
+    description: Tokens served from L1 Host DRAM cache.
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: l1_hit_blocks
+    name: ucm:deepinfer_l1_hit_blocks_total
+    type: counter
+    unit: blocks
+    description: Blocks served from L1 Host DRAM cache.
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: l2_hit_tokens
+    name: ucm:deepinfer_l2_hit_tokens_total
+    type: counter
+    unit: tokens
+    description: Tokens served from L2 POSIX store.
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: quarantined_tasks
+    name: ucm:deepinfer_quarantined_tasks
+    type: gauge
+    unit: tasks
+    description: Current in-flight tasks held in cancel quarantine awaiting completion.
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: leaked_buffers
+    name: ucm:deepinfer_leaked_buffers
+    type: gauge
+    unit: buffers
+    description: Outstanding unreturned host buffers (expected 0 after finish/close).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: prefix_cache_enabled
+    name: ucm:deepinfer_prefix_cache_enabled
+    type: gauge
+    unit: boolean
+    description: Prefix cache active state (1 enabled, 0 degraded/disabled).
+    alias: null
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: keep
+    ab_comparable: false
+
+  - stat_key: save_duration
+    name: ucm:deepinfer_save_duration_seconds
+    type: histogram
+    unit: seconds
+    description: Duration of optional write submission/persistence in seconds.
+    alias: ucm_save_latency_seconds
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: convert_ms_to_s_if_aliased_to_ucm
+    ab_comparable: false
+
+  - stat_key: load_duration
+    name: ucm:deepinfer_load_duration_seconds
+    type: histogram
+    unit: seconds
+    description: Duration of optional prefix load and restore in seconds.
+    alias: ucm_load_latency_seconds
+    phase: P1
+    owner: deepinfer-adapter
+    phase2_mapping: convert_ms_to_s_if_aliased_to_ucm
+    ab_comparable: false

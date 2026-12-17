@@ -24,7 +24,10 @@
 
 import re
 
-from ucm.integration.vllm.patch.logger_patch import patch_logger as patch_logger
+try:
+    from ucm.integration.vllm.patch.logger_patch import patch_logger as patch_logger
+except ImportError:
+    patch_logger = None  # Pure-Python / non-vLLM environments (e.g. local CPU mock)
 
 _UCM_BACKEND_DIST = re.compile(
     r"(?:[a-z0-9]+-)*uc-manager-"
