@@ -211,7 +211,7 @@ def build_status_json(
         },
         "versions": {
             "ucm": "0.11.0",
-            "vllm_ascend": "not-installed (target: 0.34.0; user baseline image: 0.34.0rc1-a5)",
+            "deepinfer": "0.1.0",
             "baseline_commit": "cdd32f0",
         },
         "config_fingerprint": {

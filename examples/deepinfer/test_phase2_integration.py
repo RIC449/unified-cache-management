@@ -232,3 +232,31 @@ def test_phase2_q10_bridge_end_to_end_reserve_cap_and_try_allocate_fallback(tmp_
     assert ei.value.code == ERR_LAYOUT_MISMATCH
 
     bridge.close()
+
+
+def test_deepinfer_ucm_zero_vllm_dependency():
+    """DeepInfer + UCM integration must never import vllm or emit vllm_ascend metadata."""
+    import sys
+
+    assert "vllm" not in sys.modules
+    assert "vllm_ascend" not in sys.modules
+
+    from validate_local import build_status_json
+
+    status = build_status_json(
+        [
+            {
+                "id": "DUMMY-P0",
+                "priority": "P0",
+                "status": "PASS",
+                "reason": None,
+                "actual": "ok",
+                "duration_ms": 1,
+                "artifact": "",
+            }
+        ],
+        profile="local-mock",
+    )
+    assert "vllm_ascend" not in status["versions"]
+    assert status["versions"]["deepinfer"] == "0.1.0"
+
