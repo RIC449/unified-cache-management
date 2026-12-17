@@ -41,6 +41,7 @@ from ucm.integration.deepinfer.ucm_block_hasher import (
     verify_and_compute_weights_digest,
 )
 from ucm.integration.deepinfer.ucm_cache_adapter import CacheAdapter, MockCacheAdapter
+from ucm.integration.deepinfer.ucm_npu_cache_adapter import NPUCacheAdapter, is_real_cache_engine
 from ucm.integration.deepinfer.ucm_config import (
     UcmDeepInferConfig,
     load_model_config_window_size,
@@ -161,6 +162,7 @@ class DeepInferConnector(DeepInferKVConnector):
         read_delay_s: float = 0.0,
         engine_version: str = DEFAULT_ENGINE_VERSION,
         kv_format_version: str = KV_FORMAT_VERSION,
+        q10_mode: Optional[bool] = None,
     ) -> None:
         if config is None:
             self.config = UcmDeepInferConfig()
@@ -176,6 +178,9 @@ class DeepInferConnector(DeepInferKVConnector):
         self._read_delay_s = read_delay_s
         self.engine_version = engine_version
         self.kv_format_version = kv_format_version
+        self._q10_mode_override: Optional[bool] = q10_mode
+        self._q10_mode: bool = bool(q10_mode) if q10_mode is not None else False
+        self._lookahead_tokens: int = 0
 
         self._lock = threading.RLock()
         self._initialized = False
@@ -224,6 +229,10 @@ class DeepInferConnector(DeepInferKVConnector):
     def prefix_cache_enabled(self) -> bool:
         return self._prefix_cache_enabled
 
+    @property
+    def q10_mode(self) -> bool:
+        return self._q10_mode
+
     def initialize(self, cache_engine: Any, cache_config: Any) -> None:
         self._trace("initialize")
         with self._lock:
@@ -245,10 +254,11 @@ class DeepInferConnector(DeepInferKVConnector):
                     fail_closed=True,
                 )
 
-            # Engine version override if provided by cache_config
+            # Engine version & lookahead_tokens override if provided by cache_config / config view
             eng_ver = getattr(cache_config, "engine_version", None)
             if isinstance(eng_ver, str) and eng_ver.strip():
                 self.engine_version = eng_ver.strip()
+            self._lookahead_tokens = max(0, int(getattr(cache_config, "lookahead_tokens", 0) or 0))
 
             # 3. Resolve model paths cleanly (no double-joining) & optional model_config_path
             model_root, manifest_path, model_config_path = resolve_model_paths(self.config)
@@ -294,13 +304,23 @@ class DeepInferConnector(DeepInferKVConnector):
                     fail_closed=True,
                 )
 
-            # 5. Construct CacheAdapter (Connector accesses KV/State ONLY via CacheAdapter)
-            self._cache_adapter = MockCacheAdapter(
-                cache_engine,
-                cache_config,
-                dma_delay_s=self._dma_delay_s,
-                record_trace=self.config.enable_record_traces,
-            )
+            # 6. Construct CacheAdapter & determine Phase 1 Mock vs Phase 2 Q10 mode
+            real_engine = is_real_cache_engine(cache_engine)
+            self._q10_mode = self._q10_mode_override if self._q10_mode_override is not None else real_engine
+            if real_engine:
+                self._cache_adapter = NPUCacheAdapter(
+                    cache_engine,
+                    cache_config,
+                    persist_state=not self._q10_mode,
+                    record_trace=self.config.enable_record_traces,
+                )
+            else:
+                self._cache_adapter = MockCacheAdapter(
+                    cache_engine,
+                    cache_config,
+                    dma_delay_s=self._dma_delay_s,
+                    record_trace=self.config.enable_record_traces,
+                )
 
             # 6. Initialize storage backend + startup recovery (degrade only if required=False and storage unavailable)
             try:
@@ -571,7 +591,7 @@ class DeepInferConnector(DeepInferKVConnector):
 
         # Metadata pre-scan for load_tokens_threshold (before reading/verifying KV blobs; Appendix A.3)
         if self.config.load_tokens_threshold > 0:
-            r_candidate = self._estimate_r_candidate(ns, prefix_chain)
+            r_candidate = self._estimate_r_candidate(ns, prefix_chain, prompt_len=prompt_len)
             if r_candidate <= self.config.load_tokens_threshold:
                 seq.num_cached_tokens = 0
                 return _finalize_prepare(
@@ -653,53 +673,63 @@ class DeepInferConnector(DeepInferKVConnector):
         kv_matched_tokens = matched_blocks * stride
         matched_keys = [e["key"] for e in matched_entries]
 
-        # Find highest valid snapshot boundary <= kv_matched_tokens (Phase 1 mock requires KV + valid State)
+        # Determine restorable boundary R:
+        # - Phase 2 Q10 default (`self._q10_mode=True`): zero-state SWA bounded replay (Appendix B.7),
+        #   R_q10 = max(0, min(kv_matched_tokens - recompute_window, cap)), no State snapshot required.
+        # - Phase 1 Mock (`self._q10_mode=False`): highest valid `snapshots/<key>` <= kv_matched_tokens.
         restorable_tokens = 0
         restorable_blocks = 0
         state_bytes_loaded: Optional[bytes] = None
 
-        for blk_idx in range(matched_blocks - 1, -1, -1):
-            if req.cancelled:
-                return _finalize_prepare(None)
-            entry = matched_entries[blk_idx]
-            key = entry["key"]
-            if time.monotonic() > deadline:
-                return self._handle_load_timeout(req, seq, t0, l2_kv_read_total, l2_state_read_total, _finalize_prepare)
-            sr = self._backend.get_snapshot(
-                namespace=ns,
-                key=key,
-                expected_kv_chain_hash=entry["chain_hash"],
-                bypass_l1=self.config.bypass_l1,
-                read_state=True,
-            )
-            l2_state_read_total += sr.l2_state_read_bytes
-            if req.cancelled:
-                return _finalize_prepare(None)
-            if time.monotonic() > deadline:
-                return self._handle_load_timeout(req, seq, t0, l2_kv_read_total, l2_state_read_total, _finalize_prepare)
+        if self._q10_mode:
+            r_raw_q10 = max(0, kv_matched_tokens - self.config.recompute_window)
+            reserve = max(self._lookahead_tokens, 1)
+            cap = (max(0, prompt_len - reserve) // stride) * stride
+            restorable_tokens = max(0, min(r_raw_q10, cap))
+            restorable_blocks = restorable_tokens // stride
+        else:
+            for blk_idx in range(matched_blocks - 1, -1, -1):
+                if req.cancelled:
+                    return _finalize_prepare(None)
+                entry = matched_entries[blk_idx]
+                key = entry["key"]
+                if time.monotonic() > deadline:
+                    return self._handle_load_timeout(req, seq, t0, l2_kv_read_total, l2_state_read_total, _finalize_prepare)
+                sr = self._backend.get_snapshot(
+                    namespace=ns,
+                    key=key,
+                    expected_kv_chain_hash=entry["chain_hash"],
+                    bypass_l1=self.config.bypass_l1,
+                    read_state=True,
+                )
+                l2_state_read_total += sr.l2_state_read_bytes
+                if req.cancelled:
+                    return _finalize_prepare(None)
+                if time.monotonic() > deadline:
+                    return self._handle_load_timeout(req, seq, t0, l2_kv_read_total, l2_state_read_total, _finalize_prepare)
 
-            if not sr.found:
-                continue
-            if sr.index_corrupt or sr.state_corrupt or sr.state_bytes is None:
-                # Isolate ONLY snapshots/<key> without touching valid KV block chain!
-                self._backend.quarantine_snapshot(namespace=ns, key=key, reason=sr.detail)
-                req.state_checksum_errors += 1
-                req.checksum_errors += 1
-                self._metrics.inc("state_checksum_errors", 1)
-                self._metrics.inc("checksum_errors", 1)
+                if not sr.found:
+                    continue
+                if sr.index_corrupt or sr.state_corrupt or sr.state_bytes is None:
+                    # Isolate ONLY snapshots/<key> without touching valid KV block chain!
+                    self._backend.quarantine_snapshot(namespace=ns, key=key, reason=sr.detail)
+                    req.state_checksum_errors += 1
+                    req.checksum_errors += 1
+                    self._metrics.inc("state_checksum_errors", 1)
+                    self._metrics.inc("checksum_errors", 1)
+                    degraded = True
+                    detail = f"corrupt_state_at_boundary_{(blk_idx + 1) * stride}:{sr.detail}"
+                    continue
+
+                restorable_blocks = blk_idx + 1
+                restorable_tokens = restorable_blocks * stride
+                state_bytes_loaded = sr.state_bytes
+                break
+
+            if kv_matched_tokens > restorable_tokens:
                 degraded = True
-                detail = f"corrupt_state_at_boundary_{(blk_idx + 1) * stride}:{sr.detail}"
-                continue
-
-            restorable_blocks = blk_idx + 1
-            restorable_tokens = restorable_blocks * stride
-            state_bytes_loaded = sr.state_bytes
-            break
-
-        if kv_matched_tokens > restorable_tokens:
-            degraded = True
-            if detail == "ok":
-                detail = f"kv_only_tail_matched_{kv_matched_tokens}_restorable_{restorable_tokens}"
+                if detail == "ok":
+                    detail = f"kv_only_tail_matched_{kv_matched_tokens}_restorable_{restorable_tokens}"
 
         # Re-check cancellation right before mutating seq / pinning (H2)
         if req.cancelled:
@@ -708,28 +738,58 @@ class DeepInferConnector(DeepInferKVConnector):
             req.state_read_bytes += l2_state_read_total
             self._metrics.inc("store_read_bytes", l2_store_read_total)
             self._metrics.inc("state_read_bytes", l2_state_read_total)
-            return _finalize_prepare(PrepareResult(request_id=req_id))
+            return _finalize_prepare(None)
 
-        # Atomic restore into CacheAdapter for [0..restorable_blocks) + State@R (H7)
+        # Atomic restore into CacheAdapter for [0..restorable_blocks) (+ State@R in Phase 1 mock) (H7 / Phase 2 Q10)
         resumed_tokens = restorable_tokens
         keys_for_resume = matched_keys[:restorable_blocks]
         loaded_kv_bytes_total = 0
         loaded_state_bytes_total = 0
         state_restored = False
         state_restored_tokens = 0
+        preallocated_by_prepare = False
 
-        if restorable_blocks > 0 and state_bytes_loaded is not None:
+        should_restore = restorable_blocks > 0 and (self._q10_mode or state_bytes_loaded is not None)
+        if should_restore:
+            # Phase 2 real scheduler pre-allocation: allocate physical block_table before restoring HBM blocks
+            if (
+                scheduler is not None
+                and callable(getattr(scheduler, "try_allocate_seq", None))
+                and len(getattr(seq, "block_table", ()) or ()) == 0
+            ):
+                try:
+                    allocated = bool(scheduler.try_allocate_seq(seq))
+                except Exception as exc:
+                    allocated = False
+                    detail = f"try_allocate_seq_error:{exc}"
+                if not allocated:
+                    restorable_blocks = 0
+                    restorable_tokens = 0
+                    resumed_tokens = 0
+                    keys_for_resume = []
+                    degraded = True
+                    if detail == "ok":
+                        detail = "try_allocate_seq_failed"
+                else:
+                    preallocated_by_prepare = True
+
+        if restorable_blocks > 0 and (self._q10_mode or state_bytes_loaded is not None):
             kv_concat = b"".join(matched_kv_bytes[:restorable_blocks])
             exp_kv_size = restorable_blocks * self._cache_adapter.bytes_per_block
-            exp_st_size = int(getattr(self._cache_adapter, "state_bytes", len(state_bytes_loaded)))
-            if len(kv_concat) != exp_kv_size or (exp_st_size > 0 and len(state_bytes_loaded) != exp_st_size):
-                # Size mismatch before touching seq -> clean fallback to R=0
+            exp_st_size = 0 if self._q10_mode else int(getattr(self._cache_adapter, "state_bytes", len(state_bytes_loaded or b"")))
+            actual_st_size = 0 if self._q10_mode else len(state_bytes_loaded or b"")
+            if len(kv_concat) != exp_kv_size or (exp_st_size > 0 and actual_st_size != exp_st_size):
+                if preallocated_by_prepare and scheduler is not None and callable(getattr(scheduler, "free_seq", None)):
+                    try:
+                        scheduler.free_seq(seq)
+                    except Exception:
+                        pass
                 restorable_blocks = 0
                 restorable_tokens = 0
                 resumed_tokens = 0
                 keys_for_resume = []
                 degraded = True
-                detail = f"restore_size_mismatch:kv={len(kv_concat)}/{exp_kv_size},st={len(state_bytes_loaded)}/{exp_st_size}"
+                detail = f"restore_size_mismatch:kv={len(kv_concat)}/{exp_kv_size},st={actual_st_size}/{exp_st_size}"
             else:
                 prev_hbm_blocks = dict(getattr(seq, "hbm_blocks", {})) if hasattr(seq, "hbm_blocks") else None
                 prev_hbm_state = dict(getattr(seq, "hbm_state", {})) if hasattr(seq, "hbm_state") else None
@@ -737,11 +797,12 @@ class DeepInferConnector(DeepInferKVConnector):
                 prev_restored_st = getattr(seq, "restored_state_boundary", None) if hasattr(seq, "restored_state_boundary") else None
                 try:
                     self._cache_adapter.restore_blocks(seq, list(range(restorable_blocks)), kv_concat)
-                    self._cache_adapter.restore_state(seq, restorable_tokens, state_bytes_loaded)
                     loaded_kv_bytes_total = len(kv_concat)
-                    loaded_state_bytes_total = len(state_bytes_loaded)
-                    state_restored = True
-                    state_restored_tokens = restorable_tokens
+                    if not self._q10_mode and state_bytes_loaded is not None:
+                        self._cache_adapter.restore_state(seq, restorable_tokens, state_bytes_loaded)
+                        loaded_state_bytes_total = len(state_bytes_loaded)
+                        state_restored = True
+                        state_restored_tokens = restorable_tokens
                     self._pin_keys(req, keys_for_resume)
 
                     # Tier hit accounting for restored blocks
@@ -753,7 +814,7 @@ class DeepInferConnector(DeepInferKVConnector):
                     if l2_blocks > 0:
                         self._metrics.inc("l2_hit_tokens", l2_blocks * stride)
                 except Exception as exc:
-                    # Atomic rollback: undo partial KV write and degrade cleanly to R=0 (H7)
+                    # Atomic rollback: undo partial KV write / pre-allocated blocks and degrade cleanly to R=0 (H7)
                     if prev_hbm_blocks is not None:
                         seq.hbm_blocks = prev_hbm_blocks
                     if prev_hbm_state is not None:
@@ -762,6 +823,11 @@ class DeepInferConnector(DeepInferKVConnector):
                         seq.restored_blocks = prev_restored_blks
                     if hasattr(seq, "restored_state_boundary"):
                         seq.restored_state_boundary = prev_restored_st
+                    if preallocated_by_prepare and scheduler is not None and callable(getattr(scheduler, "free_seq", None)):
+                        try:
+                            scheduler.free_seq(seq)
+                        except Exception:
+                            pass
                     self._release_pins(req)
                     restorable_blocks = 0
                     restorable_tokens = 0
@@ -779,6 +845,11 @@ class DeepInferConnector(DeepInferKVConnector):
 
         # Critical invariant: seq.num_cached_tokens MUST be set to R (NEVER kv_matched_tokens)
         seq.num_cached_tokens = resumed_tokens
+        if hasattr(seq, "cached_hit_tokens"):
+            seq.cached_hit_tokens = resumed_tokens
+        if self._q10_mode and hasattr(seq, "swa_valid_start"):
+            # Triggers DeepInfer native zero-state SWA bounded replay from R_q10 (Appendix B.7)
+            seq.swa_valid_start = resumed_tokens
         req.last_persisted_boundary = resumed_tokens
         req.last_staged_boundary = resumed_tokens
         if resumed_tokens > 0:
@@ -832,7 +903,7 @@ class DeepInferConnector(DeepInferKVConnector):
             )
         )
 
-    def _estimate_r_candidate(self, ns: str, prefix_chain: list[tuple[str, str]]) -> int:
+    def _estimate_r_candidate(self, ns: str, prefix_chain: list[tuple[str, str]], prompt_len: int = 0) -> int:
         assert self._backend is not None
         stride = self.config.stride
         matched_indices: list[tuple[int, str, str]] = []
@@ -841,6 +912,14 @@ class DeepInferConnector(DeepInferKVConnector):
             if entry is None:
                 break
             matched_indices.append((idx, key, entry["chain_hash"]))
+        if self._q10_mode:
+            kv_matched = len(matched_indices) * stride
+            r_raw = max(0, kv_matched - self.config.recompute_window)
+            if prompt_len > 0:
+                reserve = max(self._lookahead_tokens, 1)
+                cap = (max(0, prompt_len - reserve) // stride) * stride
+                return max(0, min(r_raw, cap))
+            return r_raw
         for idx, key, c_hash in reversed(matched_indices):
             snap = self._backend.get_snapshot_index(namespace=ns, key=key)
             if snap is not None and snap.get("kv_chain_hash") == c_hash:
@@ -959,7 +1038,7 @@ class DeepInferConnector(DeepInferKVConnector):
             end_blk = boundary // stride
             block_indices = list(range(start_blk, end_blk))
             kv_data = self._cache_adapter.capture_blocks(seq, block_indices) if block_indices else b""
-            state_data = self._cache_adapter.capture_state(seq, boundary)
+            state_data = b"" if self._q10_mode else self._cache_adapter.capture_state(seq, boundary)
 
             kv_buf = self._cache_adapter.allocate_host_buffer(len(kv_data))
             try:
@@ -1074,7 +1153,7 @@ class DeepInferConnector(DeepInferKVConnector):
         end_blk = boundary // stride
         block_indices = list(range(start_blk, end_blk))
         kv_data = self._cache_adapter.capture_blocks(seq, block_indices) if block_indices else b""
-        state_data = self._cache_adapter.capture_state(seq, boundary)
+        state_data = b"" if self._q10_mode else self._cache_adapter.capture_state(seq, boundary)
 
         kv_buf = self._cache_adapter.allocate_host_buffer(len(kv_data))
         try:
@@ -1183,19 +1262,20 @@ class DeepInferConnector(DeepInferKVConnector):
                 parent_key = key
                 parent_chain_hash = idx_entry["chain_hash"]
 
-            # Publish independent snapshot State index (`snapshots/<last_key>`)
-            last_key = chain[snap.end_block_idx - 1][0]
-            pub_snap, _snap_entry, st_w = backend.put_snapshot(
-                namespace=ns,
-                tenant_id=tenant_id,
-                key=last_key,
-                snapshot_boundary=snap.boundary,
-                kv_chain_hash=parent_chain_hash,
-                state_bytes=bytes(snap.state_buffer.data),
-            )
-            if pub_snap.status != "ok":
-                return {"ok": False, "kv_written": kv_written_total, "state_written": 0, "reason": pub_snap.code or "put_snapshot_failed"}
-            st_written_total += st_w
+            # Publish independent snapshot State index (`snapshots/<last_key>`) only in non-Q10 mode (Phase 1 mock / opt-in State)
+            if not self._q10_mode:
+                last_key = chain[snap.end_block_idx - 1][0]
+                pub_snap, _snap_entry, st_w = backend.put_snapshot(
+                    namespace=ns,
+                    tenant_id=tenant_id,
+                    key=last_key,
+                    snapshot_boundary=snap.boundary,
+                    kv_chain_hash=parent_chain_hash,
+                    state_bytes=bytes(snap.state_buffer.data),
+                )
+                if pub_snap.status != "ok":
+                    return {"ok": False, "kv_written": kv_written_total, "state_written": 0, "reason": pub_snap.code or "put_snapshot_failed"}
+                st_written_total += st_w
             return {
                 "ok": True,
                 "kv_written": kv_written_total,

@@ -23,6 +23,7 @@ from ucm.integration.deepinfer.ucm_config import (
     validate_ucm_config,
 )
 from ucm.integration.deepinfer.ucm_connector import DeepInferConnector
+from ucm.integration.deepinfer.ucm_npu_cache_adapter import NPUCacheAdapter, is_real_cache_engine
 
 __all__ = [
     "SPI_VERSION",
@@ -44,4 +45,6 @@ __all__ = [
     "load_ucm_config",
     "validate_ucm_config",
     "DeepInferConnector",
+    "NPUCacheAdapter",
+    "is_real_cache_engine",
 ]
