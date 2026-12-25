@@ -655,6 +655,14 @@ _CONNECTOR_COUNTER_METRICS = [
         "connector_dump_wait_errors_total",
         "Number of connector dump wait failures",
     ),
+    (
+        "connector_dump_pinned_blocks_total",
+        "Number of vLLM KV cache blocks pinned while async dumps are in flight",
+    ),
+    (
+        "connector_dump_unpinned_blocks_total",
+        "Number of vLLM KV cache blocks unpinned after async dumps complete",
+    ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     # Exported exclusively by UCMECPromMetrics to avoid duplicate registration
     # when UCMConnector (KV) and UCMECConnector (EC) coexist in one process.
@@ -1919,7 +1927,7 @@ _LINKER_METRIC_DEFINITIONS: dict[str, list[dict[str, Any]]] = {
         ),
         _histogram_metric(
             "linker_interface_lookup_duration_ms",
-            "Synchronous linker.lookup call duration including failures; not asynchronous I/O latency (ms)",
+            "linker.lookup execution time on the scheduler or worker, including failures and excluding queue wait (ms)",
             [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
         ),
         _histogram_metric(
